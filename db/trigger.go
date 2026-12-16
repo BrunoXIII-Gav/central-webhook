@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -29,7 +30,7 @@ func CreateTrigger(ctx context.Context, dbPool *pgxpool.Pool, tableName string, 
 	caseStatements := ""
 
 	if opts.UpdateEntityURL != nil {
-		caseStatements += `
+		caseStatements += fmt.Sprintf(`
 			WHEN 'entity.update.version' THEN
 				SELECT entity_defs.data
 				INTO result_data
@@ -38,14 +39,22 @@ func CreateTrigger(ctx context.Context, dbPool *pgxpool.Pool, tableName string, 
 
 				js := jsonb_set(js, '{data}', result_data, true);
 
-				IF length(js::text) > 8000 THEN
-					RAISE NOTICE 'Payload too large, truncating: %', left(js::text, 500) || '...';
-					js := jsonb_set(js, '{truncated}', 'true'::jsonb, true);
-					js := jsonb_set(js, '{data}', '"Payload too large. Truncated."'::jsonb, true);
-				END IF;
+				PERFORM http_set_curlopt('CURLOPT_CONNECTTIMEOUT', '2');
+				PERFORM http_set_curlopt('CURLOPT_TIMEOUT',        '40');
 
+				-- 3) statement_timeout local (corta a los 45s si cuelga)
+				PERFORM set_config('statement_timeout', '45s', true);
+
+				-- POST simple
+				PERFORM http_post('%s', js::text, 'application/json');
+
+				-- marcar enviado
+				js := jsonb_set(js, '{http_sent}', 'true'::jsonb, true);
+				js := jsonb_set(js, '{data}', '"Sent via HTTP"'::jsonb, true);
+
+				-- notificación ligera
 				PERFORM pg_notify('odk-events', js::text);
-		`
+		`, *opts.UpdateEntityURL)
 	}
 
 	// You need insstall the http extension for this to work
@@ -55,27 +64,63 @@ func CreateTrigger(ctx context.Context, dbPool *pgxpool.Pool, tableName string, 
 	if opts.NewSubmissionURL != nil {
 		caseStatements += fmt.Sprintf(`
 			WHEN 'submission.create' THEN
-				SELECT jsonb_build_object('xml', submission_defs.xml)
-				INTO result_data
-				FROM submission_defs
-				WHERE submission_defs.id = (NEW.details->>'submissionDefId')::int;
+			-- 1) Payload que enviarás por HTTP
+			SELECT jsonb_build_object('xml', submission_defs.xml)
+			INTO result_data
+			FROM submission_defs
+			WHERE submission_defs.id = (NEW.details->>'submissionDefId')::int;
 
-				js := jsonb_set(js, '{data}', result_data, true);
+			js := jsonb_set(js, '{data}', result_data, true);
 
-				PERFORM http_set_curlopt('CURLOPT_TIMEOUT', '40');
-				PERFORM http_set_curlopt('CURLOPT_CONNECTTIMEOUT', '1');
+			-- 2) Timeouts de cURL
+			PERFORM http_set_curlopt('CURLOPT_CONNECTTIMEOUT', '2');
+			PERFORM http_set_curlopt('CURLOPT_TIMEOUT',        '40');
 
-				PERFORM http_post('%s', js::text, 'application/json');
-				
+			-- 3) statement_timeout local (corta a los 45s si cuelga)
+			PERFORM set_config('statement_timeout', '45s', true);
+
+			-- 4) Llamada HTTP y CAPTURA del status
+			DECLARE
+				v_status integer;
+			BEGIN
+				SELECT (r).status
+				INTO v_status
+				FROM (SELECT http_post('%s', js::text, 'application/json') AS r) s;
+
+				-- 5) Tratar 4xx/5xx como error (sin RAISE si no quieres)
+				IF v_status >= 400 THEN
+				js := jsonb_set(js, '{http_sent}', 'false'::jsonb, true);
+				js := jsonb_set(js, '{http_error}', jsonb_build_object('code','HTTP','status',v_status), true);
+				js := jsonb_set(js, '{data}', '"Skipped notify"'::jsonb, true);
+				PERFORM pg_notify('odk-events', js::text);
+				RETURN NEW;
+				END IF;
+
+				-- 6) ÉXITO: marca y notifica ligero
 				js := jsonb_set(js, '{http_sent}', 'true'::jsonb, true);
 				js := jsonb_set(js, '{data}', '"Sent via HTTP"'::jsonb, true);
-
 				PERFORM pg_notify('odk-events', js::text);
+
+			EXCEPTION
+				WHEN query_canceled THEN
+				js := jsonb_set(js, '{http_sent}', 'false'::jsonb, true);
+				js := jsonb_set(js, '{http_error}', jsonb_build_object('code', SQLSTATE, 'message', SQLERRM), true);
+				js := jsonb_set(js, '{data}', '"Skipped notify"'::jsonb, true);
+				PERFORM pg_notify('odk-events', js::text);
+				RETURN NEW;
+
+				WHEN OTHERS THEN
+				js := jsonb_set(js, '{http_sent}', 'false'::jsonb, true);
+				js := jsonb_set(js, '{http_error}', jsonb_build_object('code', SQLSTATE, 'message', SQLERRM), true);
+				js := jsonb_set(js, '{data}', '"Skipped notify"'::jsonb, true);
+				PERFORM pg_notify('odk-events', js::text);
+				RETURN NEW;
+			END;
 		`, *opts.NewSubmissionURL)
 	}
 
-	if opts.ReviewSubmissionURL != nil {
-		caseStatements += `
+	if opts.ReviewSubmissionURL != nil && strings.TrimSpace(*opts.ReviewSubmissionURL) != "" {
+		caseStatements += fmt.Sprintf(`
 			WHEN 'submission.update' THEN
 				SELECT jsonb_build_object('instanceId', submission_defs."instanceId")
 				INTO result_data
@@ -86,14 +131,16 @@ func CreateTrigger(ctx context.Context, dbPool *pgxpool.Pool, tableName string, 
 				js := jsonb_set(js, '{details}', (js->'details')::jsonb - 'reviewState', true);
 				js := jsonb_set(js, '{details}', (js->'details') || result_data, true);
 
-				IF length(js::text) > 8000 THEN
-					RAISE NOTICE 'Payload too large, truncating: %', left(js::text, 500) || '...';
-					js := jsonb_set(js, '{truncated}', 'true'::jsonb, true);
-					js := jsonb_set(js, '{data}', '"Payload too large. Truncated."'::jsonb, true);
-				END IF;
+				-- POST simple (sin validaciones)
+				PERFORM http_post('%s', js::text, 'application/json');
 
+				-- >>> Clave: marca que ya fue enviado por HTTP <<<
+				js := jsonb_set(js, '{http_sent}', 'true'::jsonb, true);
+				js := jsonb_set(js, '{data}', '"Sent via HTTP"'::jsonb, true);
+
+				-- Notificación ligera
 				PERFORM pg_notify('odk-events', js::text);
-		`
+		`, *opts.ReviewSubmissionURL)
 	}
 
 	// default ELSE case (always included)
@@ -139,7 +186,7 @@ func CreateTrigger(ctx context.Context, dbPool *pgxpool.Pool, tableName string, 
 	// SQL for creating the new trigger
 	createTriggerSQL := fmt.Sprintf(`
 		CREATE TRIGGER new_audit_log_trigger
-			BEFORE INSERT OR UPDATE ON %s
+			AFTER INSERT ON %s
 			FOR EACH ROW
 				EXECUTE FUNCTION new_audit_log();
 	`, tableName)

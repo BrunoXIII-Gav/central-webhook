@@ -107,7 +107,7 @@ func (n *notifier) Listen(channel string) Subscription {
 
 	sub := &subscription{
 		channel:    channel,
-		listenChan: make(chan []byte, 2),
+		listenChan: make(chan []byte, 256),
 		notifier:   n,
 	}
 	n.subscriptions[channel] = append(existingSubs, sub)

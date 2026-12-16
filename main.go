@@ -51,11 +51,16 @@ func SetupWebhook(
 		return err
 	}
 
+	var reviewPtr *string
+	if strings.TrimSpace(reviewSubmissionUrl) != "" {
+		reviewPtr = &reviewSubmissionUrl
+	}
+
 	// init the trigger function
 	db.CreateTrigger(ctx, dbPool, "audits", db.TriggerOptions{
 		UpdateEntityURL:     &updateEntityUrl,
 		NewSubmissionURL:    &newSubmissionUrl,
-		ReviewSubmissionURL: &reviewSubmissionUrl,
+		ReviewSubmissionURL: reviewPtr,
 	})
 
 	// setup the notifier
@@ -97,21 +102,27 @@ func SetupWebhook(
 						continue
 					}
 
-					if parsedData.Type == "entity.update.version" && updateEntityUrl != "" {
-						webhook.SendRequest(log, ctx, updateEntityUrl, *parsedData, apiKey)
-					} else if parsedData.Type == "submission.create" && newSubmissionUrl != "" {
-						webhook.SendRequest(log, ctx, newSubmissionUrl, *parsedData, apiKey)
-					} else if parsedData.Type == "submission.update" && reviewSubmissionUrl != "" {
-						webhook.SendRequest(log, ctx, reviewSubmissionUrl, *parsedData, apiKey)
-					} else {
-						log.Debug(
-							fmt.Sprintf(
-								"%s event type was triggered, but no webhook url was provided",
-								parsedData.Type,
-							),
-							"eventType",
-							parsedData.Type,
-						)
+					switch parsedData.Type {
+					case "submission.create":
+						// La DB intentó el POST y falló/timeout -> solo loggear y NO reenviar
+						log.Error("DB HTTP failed for submission.create; skipping resend",
+							"eventType", parsedData.Type,
+							"id", parsedData.ID)
+						continue
+
+					case "entity.update.version":
+						if updateEntityUrl != "" {
+							webhook.SendRequest(log, ctx, updateEntityUrl, *parsedData, apiKey)
+						}
+
+					case "submission.update":
+						if reviewSubmissionUrl != "" {
+							webhook.SendRequest(log, ctx, reviewSubmissionUrl, *parsedData, apiKey)
+						}
+
+					default:
+						log.Debug("unsupported or unconfigured event type",
+							"eventType", parsedData.Type)
 					}
 				}
 			}

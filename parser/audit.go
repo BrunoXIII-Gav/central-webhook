@@ -117,12 +117,19 @@ func ParseEventJson(log *slog.Logger, ctx context.Context, data []byte) (*Proces
 		processedEvent.ID = submissionDetails.InstanceId
 
 		// Parse the raw XML data
-		rawData, ok := rawLog.Data.(map[string]interface{})
-		if !ok {
-			log.Error("invalid data type for submission.create", "data", rawLog.Data)
-			return nil, errors.New("invalid data type for submission.create")
+		if rawLog.HttpSent {
+			// Solo cuando la DB dijo que SÍ se envió por HTTP, esperamos el XML
+			if m, ok := rawLog.Data.(map[string]interface{}); ok {
+				processedEvent.Data = m
+			} else {
+				// tolerante: si por alguna razón vino raro, no tumbar el flujo
+				processedEvent.Data = nil
+				log.Warn("submission.create http_sent=true but data not a map; continuing")
+			}
+		} else {
+			// En error/timeout, no hay XML; Data puede ser string. No lo usamos.
+			processedEvent.Data = nil
 		}
-		processedEvent.Data = rawData
 
 	case "submission.update":
 		var submissionDetails OdkSubmissionDetails
